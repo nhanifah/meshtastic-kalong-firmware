@@ -8,15 +8,19 @@
  * FloodingRouter::perhapsCancelDupe cancels our copy. The default is 1: cancel on the first.
  *
  * - Text messages (plain and compressed) tolerate one heard duplicate (threshold 2): chat has no
- *   broadcast ACK/retry.
+ *   broadcast ACK/retry. Telemetry and NodeInfo get threshold 2 as well.
  * - A packet we cannot decode is judged from its plaintext header: a DM-shaped flood (to a single
  *   node, NO_NEXT_HOP_PREFERENCE) gets threshold 2; broadcasts and routed DMs get 1. noteScheduled()
  *   caches the portnum when we queue a rebroadcast (except threshold-1 broadcasts, which the header
  *   already gets right), so its later encrypted duplicates use the table.
- * - On a busy mesh (channel or TX airtime above the BUSY_* limits, or, on HAS_VARIABLE_HOPS builds, too
+ * - On a busy mesh (smoothed channel or TX airtime above the BUSY_* limits, or, on HAS_VARIABLE_HOPS builds, too
  *   many direct neighbours) every threshold is 1, today's behaviour.
  *
- * Thresholds are compile-time. Counts live in a small RAM ring, keyed by (sender, id).
+ * - On a quiet mesh a duplicate heard near the demodulation floor does not count: that relayer is far
+ *   from us, so its coverage is not ours and our neighbours may still need our copy.
+ *
+ * Thresholds are compile-time. Counts live in a small RAM ring, keyed by (sender, id); only a text
+ * entry may evict a text entry, and a duplicate that finds no slot cancels at once.
  */
 class RepeatScalingModule
 {
@@ -43,6 +47,12 @@ class RepeatScalingModule
     // Takes its inputs so tests can reach it; AirTime's buckets are private.
     static bool meshTooBusy(float channelUtilPercent, float airUtilTxPercent, uint16_t directActiveNodes);
 
+    // A duplicate heard less than this far above the demodulation floor came from a far relayer.
+    static constexpr float FAR_DUPLICATE_SNR_MARGIN_DB = 7.0f;
+    // Semtech SX126x/SX127x demodulation floor: -7.5 dB at SF7, 2.5 dB lower per SF step.
+    static float demodulationFloorSnr(uint8_t spreadingFactor);
+    static bool isFarDuplicate(float rxSnr, uint8_t spreadingFactor);
+
   protected:
     // Duplicates to hear before cancelling ours. Virtual for tests.
     virtual uint8_t getDupeCancelThreshold(const meshtastic_MeshPacket *p);
@@ -50,7 +60,10 @@ class RepeatScalingModule
     // meshTooBusy() on the live globals. Virtual for tests.
     virtual bool meshTooBusyForExtraRepeats();
 
-    uint8_t registerDupeHeard(NodeNum sender, PacketId id);
+    // Spreading factor of the active preset or manual config. Virtual for tests.
+    virtual uint8_t currentSpreadingFactor();
+
+    uint8_t registerDupeHeard(NodeNum sender, PacketId id, int32_t portnum = -1);
     void clearDupeCount(NodeNum sender, PacketId id);
     int32_t lookupNotedPortnum(NodeNum sender, PacketId id) const;
 
@@ -60,6 +73,8 @@ class RepeatScalingModule
     // Threshold from a known portnum, and from the plaintext header when the portnum is unknown.
     static uint8_t portnumThreshold(int32_t portnum);
     static uint8_t headerThreshold(const meshtastic_MeshPacket *p);
+    // Text: its entries are evicted only by other text.
+    static bool isProtected(int32_t portnum);
 
     struct DupeCountEntry {
         NodeNum sender = 0;
@@ -73,8 +88,8 @@ class RepeatScalingModule
 
     const DupeCountEntry *findEntry(NodeNum sender, PacketId id) const;
     DupeCountEntry *findEntry(NodeNum sender, PacketId id);
-    // A cleared slot if any, else the oldest.
-    DupeCountEntry &claimEntry(NodeNum sender, PacketId id);
+    // A cleared slot if any, else the oldest this portnum may evict, else nullptr.
+    DupeCountEntry *claimEntry(NodeNum sender, PacketId id, int32_t portnum);
 };
 
 extern RepeatScalingModule *repeatScalingModule;

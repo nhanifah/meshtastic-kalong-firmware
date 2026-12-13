@@ -2,6 +2,7 @@
 #include "DebugConfiguration.h"
 #include "airtime.h"
 #include "configuration.h"
+#include "mesh/MeshRadio.h"
 #include "mesh/RadioInterface.h"
 #include "modules/HopScalingModule.h"
 #include <algorithm>
@@ -36,7 +37,8 @@ bool RepeatScalingModule::meshTooBusy(float channelUtilPercent, float airUtilTxP
 
 bool RepeatScalingModule::meshTooBusyForExtraRepeats()
 {
-    const float channelUtilPercent = airTime ? airTime->channelUtilizationPercent() : 0.0f;
+    // The EMA, not the 60 s window: one noisy minute must not drop every threshold to 1
+    const float channelUtilPercent = airTime ? airTime->smoothedChannelUtilizationPercent() : 0.0f;
     const float airUtilTxPercent = airTime ? airTime->utilizationTXPercent() : 0.0f;
 #if HAS_VARIABLE_HOPS
     uint16_t directActiveNodes = 0;
@@ -50,6 +52,27 @@ bool RepeatScalingModule::meshTooBusyForExtraRepeats()
     const uint16_t directActiveNodes = 0;
 #endif
     return meshTooBusy(channelUtilPercent, airUtilTxPercent, directActiveNodes);
+}
+
+float RepeatScalingModule::demodulationFloorSnr(uint8_t spreadingFactor)
+{
+    return -2.5f * (static_cast<float>(clampSpreadFactor(spreadingFactor)) - 4.0f);
+}
+
+bool RepeatScalingModule::isFarDuplicate(float rxSnr, uint8_t spreadingFactor)
+{
+    return rxSnr < demodulationFloorSnr(spreadingFactor) + FAR_DUPLICATE_SNR_MARGIN_DB;
+}
+
+uint8_t RepeatScalingModule::currentSpreadingFactor()
+{
+    if (!config.lora.use_preset)
+        return clampSpreadFactor(config.lora.spread_factor);
+    float bwKHz;
+    uint8_t sf;
+    uint8_t cr;
+    modemPresetToParams(config.lora.modem_preset, false, bwKHz, sf, cr);
+    return sf;
 }
 
 uint8_t RepeatScalingModule::getDupeCancelThreshold(const meshtastic_MeshPacket *p)
@@ -71,6 +94,9 @@ uint8_t RepeatScalingModule::portnumThreshold(int32_t portnum)
     case meshtastic_PortNum_TEXT_MESSAGE_APP:
     case meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP:
         return 2; // Chat has no broadcast ACK/retry
+    case meshtastic_PortNum_TELEMETRY_APP:
+    case meshtastic_PortNum_NODEINFO_APP:
+        return 2; // Periodic state; a lost relay waits a full interval
     default:
         return 1;
     }
@@ -96,25 +122,37 @@ RepeatScalingModule::DupeCountEntry *RepeatScalingModule::findEntry(NodeNum send
     return const_cast<DupeCountEntry *>(static_cast<const RepeatScalingModule *>(this)->findEntry(sender, id));
 }
 
-RepeatScalingModule::DupeCountEntry &RepeatScalingModule::claimEntry(NodeNum sender, PacketId id)
+bool RepeatScalingModule::isProtected(int32_t portnum)
+{
+    return portnum == meshtastic_PortNum_TEXT_MESSAGE_APP || portnum == meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP;
+}
+
+RepeatScalingModule::DupeCountEntry *RepeatScalingModule::claimEntry(NodeNum sender, PacketId id, int32_t portnum)
 {
     DupeCountEntry *slot = findEntry(0, 0); // a received packet's from is never 0, so (0, 0) only marks a free slot
     if (!slot) {
-        slot = &dupeCounts[0];
+        // Text may evict anything; anything else only another non-text entry, so bursts cannot evict queued chat
+        const bool mayEvictProtected = isProtected(portnum);
         for (auto &entry : dupeCounts) {
-            if (entry.claimedSeq < slot->claimedSeq)
+            if (!mayEvictProtected && isProtected(entry.portnum))
+                continue;
+            if (!slot || entry.claimedSeq < slot->claimedSeq)
                 slot = &entry;
         }
+        if (!slot)
+            return nullptr;
     }
     *slot = DupeCountEntry{sender, id, 0, -1, ++claimSeq};
-    return *slot;
+    return slot;
 }
 
-uint8_t RepeatScalingModule::registerDupeHeard(NodeNum sender, PacketId id)
+uint8_t RepeatScalingModule::registerDupeHeard(NodeNum sender, PacketId id, int32_t portnum)
 {
     DupeCountEntry *entry = findEntry(sender, id);
     if (!entry)
-        entry = &claimEntry(sender, id);
+        entry = claimEntry(sender, id, portnum);
+    if (!entry)
+        return UINT8_MAX; // no slot to count in: cancel now, as threshold 1 would
     if (entry->count < UINT8_MAX)
         entry->count++;
     return entry->count;
@@ -143,8 +181,9 @@ void RepeatScalingModule::noteScheduled(NodeNum sender, PacketId id, int32_t por
     if (entry)
         entry->claimedSeq = ++claimSeq; // now queued, so no longer the oldest claim to evict
     else
-        entry = &claimEntry(sender, id);
-    entry->portnum = portnum;
+        entry = claimEntry(sender, id, portnum);
+    if (entry)
+        entry->portnum = portnum;
 }
 
 int32_t RepeatScalingModule::lookupNotedPortnum(NodeNum sender, PacketId id) const
@@ -161,10 +200,16 @@ int32_t RepeatScalingModule::resolvePortnum(const meshtastic_MeshPacket *p) cons
 
 bool RepeatScalingModule::shouldCancelDupe(const meshtastic_MeshPacket *p)
 {
+    // A far relayer covers other nodes than we do; on a busy mesh the saved airtime matters more
+    if (isFarDuplicate(p->rx_snr, currentSpreadingFactor()) && !meshTooBusyForExtraRepeats()) {
+        LOG_DEBUG("[REPEATSCALE] keep own rebroadcast of 0x%08x: dupe at %.1f dB is from a far relayer", p->id, p->rx_snr);
+        return false;
+    }
+
     const uint8_t threshold = getDupeCancelThreshold(p);
-    // Threshold 1 needs no slot
-    const uint8_t dupesHeard = threshold <= 1 ? 1 : registerDupeHeard(p->from, p->id);
     const int32_t portnum = resolvePortnum(p);
+    // Threshold 1 needs no slot
+    const uint8_t dupesHeard = threshold <= 1 ? 1 : registerDupeHeard(p->from, p->id, portnum);
 
     if (dupesHeard >= threshold) {
         LOG_INFO("[REPEATSCALE] drop own rebroadcast of 0x%08x port=%d: %u/%u dupes", p->id, portnum, dupesHeard, threshold);

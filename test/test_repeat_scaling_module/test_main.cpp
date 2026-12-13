@@ -64,6 +64,26 @@ class RepeatScalingModuleBusyShim : public RepeatScalingModule
     bool meshTooBusyForExtraRepeats() override { return testMeshBusy; }
 };
 
+// Pins both inputs of the far-duplicate gate: the busy decision and the spreading factor.
+class RepeatScalingModuleFarShim : public RepeatScalingModule
+{
+  public:
+    using RepeatScalingModule::currentSpreadingFactor;
+    using RepeatScalingModule::lookupNotedPortnum;
+
+    bool testMeshBusy = false;
+    uint8_t testSpreadingFactor = 11; // LongFast: floor -17.5 dB, far below -10.5 dB
+    bool meshTooBusyForExtraRepeats() override { return testMeshBusy; }
+    uint8_t currentSpreadingFactor() override { return testSpreadingFactor; }
+};
+
+// Calls the real currentSpreadingFactor(), not an override.
+class RepeatScalingModuleSfShim : public RepeatScalingModule
+{
+  public:
+    using RepeatScalingModule::currentSpreadingFactor;
+};
+
 static RepeatScalingModuleTestShim *shim = nullptr;
 static constexpr uint32_t kRing = RepeatScalingModule::DUPE_COUNT_TRACKER_SIZE;
 static RepeatScalingModulePlainShim *plainShim = nullptr;
@@ -676,6 +696,142 @@ void test_noteScheduled_packet_bulk_broadcasts_do_not_evict_queued_text(void)
         TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, ring.lookupNotedPortnum(kSender1, 0x70000 + i));
 }
 
+// Telemetry and NodeInfo are periodic state: a relay cancelled on the first duplicate leaves an
+// edge node waiting a whole broadcast interval, so on a quiet mesh they get chat's tolerance.
+void test_telemetry_and_nodeinfo_threshold_is_two(void)
+{
+    meshtastic_MeshPacket telemetry = makeScheduledPacket(kSender1, kId1, meshtastic_PortNum_TELEMETRY_APP);
+    meshtastic_MeshPacket nodeinfo = makeScheduledPacket(kSender2, kId2, meshtastic_PortNum_NODEINFO_APP);
+    TEST_ASSERT_EQUAL_UINT8(2, plainShim->getDupeCancelThreshold(&telemetry));
+    TEST_ASSERT_EQUAL_UINT8(2, plainShim->getDupeCancelThreshold(&nodeinfo));
+}
+
+// The busy gate keeps the extra repeat inside the airtime budget: on a busy mesh telemetry cancels on the first.
+void test_busy_mesh_suppresses_telemetry_threshold(void)
+{
+    RepeatScalingModuleBusyShim busy;
+    busy.testMeshBusy = true;
+    meshtastic_MeshPacket telemetry = makeScheduledPacket(kSender1, kId1, meshtastic_PortNum_TELEMETRY_APP);
+    TEST_ASSERT_EQUAL_UINT8(1, busy.getDupeCancelThreshold(&telemetry));
+}
+
+// A ring full of queued text leaves no slot for a telemetry duplicate: it must cancel at once rather
+// than evict chat or wait for a count it can never keep.
+void test_duplicate_without_a_free_slot_cancels_and_keeps_queued_text(void)
+{
+    RepeatScalingModuleBusyShim ring; // testMeshBusy false: telemetry threshold 2
+    for (uint32_t i = 0; i < kRing; i++)
+        ring.noteScheduled(kSender1, 0xA0000 + i, meshtastic_PortNum_TEXT_MESSAGE_APP);
+
+    meshtastic_MeshPacket telemetry = makeScheduledPacket(kSender2, kId2, meshtastic_PortNum_TELEMETRY_APP);
+    TEST_ASSERT_TRUE(ring.shouldCancelDupe(&telemetry));
+
+    meshtastic_MeshPacket text = makeDupePacket(kSender1, 0xA0000); // encrypted: needs the cached portnum
+    TEST_ASSERT_FALSE(ring.shouldCancelDupe(&text));                // first of two: still tolerated
+}
+
+// Telemetry relays may evict each other: the oldest non-text claim goes, the text entries stay.
+void test_telemetry_evicts_oldest_telemetry_not_text(void)
+{
+    RepeatScalingModuleTestShim ring;
+    for (uint32_t i = 0; i < kRing - 1; i++)
+        ring.noteScheduled(kSender1, 0xB0000 + i, meshtastic_PortNum_TEXT_MESSAGE_APP);
+    ring.noteScheduled(kSender2, 0xC0000, meshtastic_PortNum_TELEMETRY_APP);
+    ring.noteScheduled(kSender2, 0xC0001, meshtastic_PortNum_TELEMETRY_APP); // full: evicts 0xC0000
+
+    TEST_ASSERT_EQUAL_INT32(-1, ring.lookupNotedPortnum(kSender2, 0xC0000));
+    TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TELEMETRY_APP, ring.lookupNotedPortnum(kSender2, 0xC0001));
+    for (uint32_t i = 0; i < kRing - 1; i++)
+        TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, ring.lookupNotedPortnum(kSender1, 0xB0000 + i));
+}
+
+// Group 6 - far duplicates (a relayer heard near the demodulation floor covers other nodes than we do)
+
+static meshtastic_MeshPacket makeHeardDupe(NodeNum from, PacketId id, meshtastic_PortNum portnum, float rxSnr)
+{
+    meshtastic_MeshPacket p = makeScheduledPacket(from, id, portnum);
+    p.rx_snr = rxSnr;
+    return p;
+}
+
+// Semtech's table: -7.5 dB at SF7, 2.5 dB lower per step, -20 dB at SF12.
+void test_demodulation_floor_follows_spreading_factor(void)
+{
+    TEST_ASSERT_EQUAL_FLOAT(-7.5f, RepeatScalingModule::demodulationFloorSnr(7));
+    TEST_ASSERT_EQUAL_FLOAT(-17.5f, RepeatScalingModule::demodulationFloorSnr(11));
+    TEST_ASSERT_EQUAL_FLOAT(-20.0f, RepeatScalingModule::demodulationFloorSnr(12));
+}
+
+// Far means below floor + margin; exactly at that line is near, so a strong-enough relayer still cancels.
+void test_far_duplicate_boundary_is_floor_plus_margin(void)
+{
+    const float line = RepeatScalingModule::demodulationFloorSnr(11) + RepeatScalingModule::FAR_DUPLICATE_SNR_MARGIN_DB;
+    TEST_ASSERT_FALSE(RepeatScalingModule::isFarDuplicate(line, 11));
+    TEST_ASSERT_TRUE(RepeatScalingModule::isFarDuplicate(line - 0.5f, 11));
+}
+
+// The same SNR is far on a short-range preset and near on a long-range one.
+void test_far_duplicate_line_moves_with_the_preset(void)
+{
+    TEST_ASSERT_TRUE(RepeatScalingModule::isFarDuplicate(-5.0f, 7));   // SHORT_*: line at -0.5 dB
+    TEST_ASSERT_FALSE(RepeatScalingModule::isFarDuplicate(-5.0f, 11)); // LONG_FAST: line at -10.5 dB
+}
+
+// The chain A-C ... A-B-D: C relays first because A hears it weakly. B hears C near the floor and must
+// keep its copy, since D hears only B. A strong duplicate still cancels as before.
+void test_far_duplicate_does_not_cancel_on_a_quiet_mesh(void)
+{
+    RepeatScalingModuleFarShim b;
+    meshtastic_MeshPacket fromC = makeHeardDupe(kSender1, kId1, meshtastic_PortNum_POSITION_APP, -15.0f);
+    TEST_ASSERT_FALSE(b.shouldCancelDupe(&fromC));
+
+    meshtastic_MeshPacket fromNear = makeHeardDupe(kSender1, kId1, meshtastic_PortNum_POSITION_APP, 5.0f);
+    TEST_ASSERT_TRUE(b.shouldCancelDupe(&fromNear));
+}
+
+// On a busy mesh the saved airtime matters more than the far relayer's coverage gap: cancel as before.
+void test_far_duplicate_cancels_on_a_busy_mesh(void)
+{
+    RepeatScalingModuleFarShim b;
+    b.testMeshBusy = true;
+    meshtastic_MeshPacket fromC = makeHeardDupe(kSender1, kId1, meshtastic_PortNum_POSITION_APP, -15.0f);
+    TEST_ASSERT_TRUE(b.shouldCancelDupe(&fromC));
+}
+
+// Far duplicates are not counted: text still needs two NEAR duplicates, and the far ones take no slot.
+void test_far_duplicates_do_not_count_toward_the_threshold(void)
+{
+    RepeatScalingModuleFarShim b;
+    for (int i = 0; i < 3; i++) {
+        meshtastic_MeshPacket far = makeHeardDupe(kSender1, kId1, meshtastic_PortNum_TEXT_MESSAGE_APP, -15.0f);
+        TEST_ASSERT_FALSE(b.shouldCancelDupe(&far));
+    }
+    TEST_ASSERT_EQUAL_INT32(-1, b.lookupNotedPortnum(kSender1, kId1));
+
+    meshtastic_MeshPacket near = makeHeardDupe(kSender1, kId1, meshtastic_PortNum_TEXT_MESSAGE_APP, 5.0f);
+    TEST_ASSERT_FALSE(b.shouldCancelDupe(&near)); // first near duplicate of two
+    TEST_ASSERT_TRUE(b.shouldCancelDupe(&near));
+}
+
+// The live spreading factor comes from the preset when one is in use, else from the manual setting.
+void test_current_spreading_factor_reads_preset_then_manual_config(void)
+{
+    RepeatScalingModuleSfShim m;
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    TEST_ASSERT_EQUAL_UINT8(11, m.currentSpreadingFactor());
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+    TEST_ASSERT_EQUAL_UINT8(7, m.currentSpreadingFactor());
+
+    config.lora.use_preset = false;
+    config.lora.spread_factor = 12;
+    TEST_ASSERT_EQUAL_UINT8(12, m.currentSpreadingFactor());
+
+    config.lora = saved;
+}
+
 void test_shouldCancelDupe_end_to_end_with_encrypted_duplicate(void)
 {
     // Full path through the real (non-overridden) threshold logic, starting from an encrypted
@@ -785,6 +941,21 @@ void setup()
     RUN_TEST(test_noteScheduled_packet_bulk_broadcasts_do_not_evict_queued_text);
     RUN_TEST(test_shouldCancelDupe_end_to_end_with_encrypted_duplicate);
     RUN_TEST(test_shouldCancelDupe_end_to_end_with_encrypted_dm_duplicate);
+
+    printf("\n=== QoS: telemetry / NodeInfo tolerance and protected text slots ===\n");
+    RUN_TEST(test_telemetry_and_nodeinfo_threshold_is_two);
+    RUN_TEST(test_busy_mesh_suppresses_telemetry_threshold);
+    RUN_TEST(test_duplicate_without_a_free_slot_cancels_and_keeps_queued_text);
+    RUN_TEST(test_telemetry_evicts_oldest_telemetry_not_text);
+
+    printf("\n=== far duplicates (SNR-gated cancel) ===\n");
+    RUN_TEST(test_demodulation_floor_follows_spreading_factor);
+    RUN_TEST(test_far_duplicate_boundary_is_floor_plus_margin);
+    RUN_TEST(test_far_duplicate_line_moves_with_the_preset);
+    RUN_TEST(test_far_duplicate_does_not_cancel_on_a_quiet_mesh);
+    RUN_TEST(test_far_duplicate_cancels_on_a_busy_mesh);
+    RUN_TEST(test_far_duplicates_do_not_count_toward_the_threshold);
+    RUN_TEST(test_current_spreading_factor_reads_preset_then_manual_config);
 
     exit(UNITY_END());
 }
