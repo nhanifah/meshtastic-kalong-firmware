@@ -208,6 +208,12 @@ https://github.com/brad112358/easy_E22
 #define SX126X_TXEN RADIOLIB_NC // Assuming that DIO2 is connected to TXEN pin. If not, TXEN must be connected.
 #endif
 
+// Megalodon by YD1LCT: E22-900M30S, TXEN tied to DIO2. Its PA adds ~8 dB to the SX1262's output.
+#ifdef MEGALODON_E22_900M30S
+#undef TX_GAIN_LORA
+#define TX_GAIN_LORA 8
+#endif
+
 // LR1121
 #ifdef USE_LR1121
 #define LR1121_IRQ_PIN (0 + 10)      // P0.10 IRQ
