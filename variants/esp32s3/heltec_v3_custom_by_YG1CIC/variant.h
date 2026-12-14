@@ -47,7 +47,7 @@
 #define SX126X_RXEN 19 // E22 RXEN; GPIO19 is free, the V3's USB goes through its CP2102
 #define SX126X_TXEN RADIOLIB_NC
 #define SX126X_DIO2_AS_RF_SWITCH // E22 TXEN is jumpered to DIO2
-#define SX126X_DIO3_TCXO_VOLTAGE 1.8
+#define SX126X_DIO3_TCXO_VOLTAGE 2.2
 
 #define TX_GAIN_LORA 8 // E22-900M30S PA adds ~8 dB to the SX1262's output
 

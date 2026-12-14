@@ -165,12 +165,17 @@ https://github.com/brad112358/easy_E22
 #define LORA_CS (32 + 13) // P1.13
 
 // LORA MODULES
+// Megalodon carries an E22-900M30S, an SX1262: it skips probing for the other radio families.
+#ifdef MEGALODON_E22_900M30S
+#define USE_SX1262
+#else
 #define USE_LLCC68
 #define USE_SX1262
 #define USE_RF95
 #define USE_SX1268
 #define USE_LR1121
 #define USE_LR2021
+#endif
 
 // RF95 CONFIG
 #define LORA_DIO0 (0 + 29) // P0.29 BUSY
@@ -307,8 +312,12 @@ settings.
 
 */
 
+#ifdef MEGALODON_E22_900M30S
+#define SX126X_DIO3_TCXO_VOLTAGE 2.2 // E22-900M30S has a TCXO; drive it at 2.2 V and do not fall back to XTAL
+#else
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
 #define TCXO_OPTIONAL // make it so that the firmware can try both TCXO and XTAL
+#endif
 
 // E-Ink DIY
 #define PIN_EINK_CS (32 + 7)
