@@ -3,6 +3,7 @@
 #include <esp_ota_ops.h>
 #endif
 #include "ProtobufModule.h"
+#include "concurrency/OSThread.h"
 #include "meshUtils.h"
 #include <sys/types.h>
 #if HAS_WIFI
@@ -21,7 +22,9 @@ struct AdminModule_ObserverData {
 /**
  * Admin module for admin messages
  */
-class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Observable<AdminModule_ObserverData *>
+class AdminModule : public ProtobufModule<meshtastic_AdminMessage>,
+                    public Observable<AdminModule_ObserverData *>,
+                    private concurrency::OSThread
 {
     friend class AdminModuleTestShim; // test/support/AdminModuleTestShim.h - native tests reach the private handlers/state
 
@@ -38,13 +41,17 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     */
     virtual bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_AdminMessage *p) override;
 
+    /// Retires an abandoned edit transaction even when no further admin message arrives.
+    virtual int32_t runOnce() override;
+
   private:
     bool hasOpenEditTransaction = false;
     // Each deferred write restarts the clock, so this bounds the gap between writes, not the length
     // of the edit; a bulk import sends them milliseconds apart.
     static constexpr uint32_t EDIT_TRANSACTION_IDLE_MS = 60 * 1000;
-    uint32_t editTransactionActivityMs = 0; // millis() of the last save this transaction deferred
-    int deferredEditSegments = 0;           // segments that transaction has touched but not yet saved
+    static constexpr uint32_t EDIT_TRANSACTION_CHECK_MS = 10 * 1000; // how often runOnce() looks for one
+    uint32_t editTransactionActivityMs = 0;                          // millis() of the last save this transaction deferred
+    int deferredEditSegments = 0;                                    // segments that transaction has touched but not yet saved
     /// Retire an open edit transaction whose client stopped talking, persisting what it applied.
     void expireStaleEditTransaction();
 #ifdef PIO_UNIT_TESTING

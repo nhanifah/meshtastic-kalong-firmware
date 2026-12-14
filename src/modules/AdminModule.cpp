@@ -1861,6 +1861,14 @@ void AdminModule::reboot(int32_t seconds)
     rebootAtMsec = (seconds < 0) ? 0 : Time::timerEndsAtMillis(seconds * 1000);
 }
 
+// A phone that drops its link mid-edit sends nothing more, so waiting for the next admin message
+// could leave a changed role in RAM only, lost at the next reboot.
+int32_t AdminModule::runOnce()
+{
+    expireStaleEditTransaction();
+    return EDIT_TRANSACTION_CHECK_MS;
+}
+
 // Without this, a commit that never arrives leaves the transaction open forever and every later
 // config write from any client is applied, acknowledged, and then never saved.
 void AdminModule::expireStaleEditTransaction()
@@ -1974,7 +1982,9 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     return true;
 }
 
-AdminModule::AdminModule() : ProtobufModule("Admin", meshtastic_PortNum_ADMIN_APP, &meshtastic_AdminMessage_msg)
+AdminModule::AdminModule()
+    : ProtobufModule("Admin", meshtastic_PortNum_ADMIN_APP, &meshtastic_AdminMessage_msg),
+      concurrency::OSThread("Admin", EDIT_TRANSACTION_CHECK_MS)
 {
     // restrict to the admin channel for rx
     // boundChannel = Channels::adminChannel;

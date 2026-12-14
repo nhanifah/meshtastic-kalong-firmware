@@ -183,6 +183,42 @@ void test_event_mode_caps_optimized_response()
 #endif
 
 // -----------------------------------------------------------------------
+// getBluetoothWindowMs - how long a power-saving ESP32 stays in DARK with Bluetooth on before light sleep
+// -----------------------------------------------------------------------
+//
+// A router's default window used to be 1 s, too short for a phone to find and connect to it, so a
+// sleeping router could only be reached by pressing its button. Routers now get at least 30 s.
+
+// An unset wait_bluetooth_secs on a router opens a 30 s window, not the 1 s router default.
+void test_bluetooth_window_router_default_is_raised_to_minimum()
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_EQUAL_UINT32(30000U, Default::getBluetoothWindowMs(0));
+}
+
+// A router configured below the minimum, here 5 s, is still raised to 30 s; ROUTER_LATE counts as a router.
+void test_bluetooth_window_router_late_short_config_is_raised()
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+    TEST_ASSERT_EQUAL_UINT32(30000U, Default::getBluetoothWindowMs(5));
+}
+
+// A router configured above the minimum keeps its own value.
+void test_bluetooth_window_router_longer_config_is_kept()
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    TEST_ASSERT_EQUAL_UINT32(120000U, Default::getBluetoothWindowMs(120));
+}
+
+// Other roles keep the unchanged behaviour: 60 s by default and a short configured value as is.
+void test_bluetooth_window_client_is_not_raised()
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    TEST_ASSERT_EQUAL_UINT32(60000U, Default::getBluetoothWindowMs(0));
+    TEST_ASSERT_EQUAL_UINT32(5000U, Default::getBluetoothWindowMs(5));
+}
+
+// -----------------------------------------------------------------------
 // getConfiguredOrDefaultMsScaled(..., TrafficType) - the region-throttle overload
 // -----------------------------------------------------------------------
 //
@@ -275,6 +311,10 @@ void setup()
     RUN_TEST(test_ms_default_clamps);
     RUN_TEST(test_scaled_overflow_saturates);
     RUN_TEST(test_configured_or_default_hop_limit);
+    RUN_TEST(test_bluetooth_window_router_default_is_raised_to_minimum);
+    RUN_TEST(test_bluetooth_window_router_late_short_config_is_raised);
+    RUN_TEST(test_bluetooth_window_router_longer_config_is_kept);
+    RUN_TEST(test_bluetooth_window_client_is_not_raised);
     RUN_TEST(test_trafficType_noRegion_returnsUnthrottled);
     RUN_TEST(test_trafficType_neutralThrottle_returnsUnthrottled);
     RUN_TEST(test_trafficType_regionThrottleMultiplies);

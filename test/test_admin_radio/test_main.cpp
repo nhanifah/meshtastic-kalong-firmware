@@ -2317,6 +2317,37 @@ static void test_editTransaction_active_isNotRetired()
     TEST_ASSERT_EQUAL_INT(1, warningsContaining("There may be name issues on channels 0, 1"));
 }
 
+// A phone that drops its link mid-edit sends no further admin message. The periodic check alone must
+// retire the transaction and save what it applied, or a changed setting such as the device role lives
+// only in RAM and is lost at the next reboot.
+static void test_editTransaction_abandoned_isRetiredByPeriodicCheck()
+{
+    usePresetLongFast();
+    sendBeginEdit();
+    sendSetChannel(makeChannel(0, meshtastic_Channel_Role_PRIMARY, "long fast", DEFAULT_KEY, 1));
+    TEST_ASSERT_TRUE(testAdmin->editTransactionOpen());
+
+    testAdmin->ageEditTransaction();
+    testAdmin->runOnce(); // no admin message: only the thread runs
+
+    TEST_ASSERT_FALSE(testAdmin->editTransactionOpen());
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("looks like a mistype of 'LongFast'"));
+}
+
+// The periodic check leaves a transaction inside its idle window alone.
+static void test_editTransaction_active_isNotRetiredByPeriodicCheck()
+{
+    usePresetLongFast();
+    sendBeginEdit();
+    sendSetChannel(makeChannel(0, meshtastic_Channel_Role_PRIMARY, "long fast", DEFAULT_KEY, 1));
+
+    testAdmin->runOnce();
+
+    TEST_ASSERT_TRUE(testAdmin->editTransactionOpen());
+    TEST_ASSERT_EQUAL_INT(0, (int)capturedWarnings.size());
+    sendCommitEdit();
+}
+
 static void test_warn_license_noTransaction_emittedImmediately()
 {
     usePresetLongFast();
@@ -2541,7 +2572,9 @@ static void test_toggleMutedNode_skipsRadioReload_butPersists()
 #if HAS_SCREEN
 static void test_toggleNodeMuted_flipsBitAndSkipsRadioReload()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    // Start unmuted: test_toggleMutedNode_skipsRadioReload_butPersists saves a muted node to disk, and
+    // whether this test's fresh NodeDB loads it depends on what earlier tests left on disk.
+    nodeInfoLiteSetBit(nodeDB->getOrCreateMeshNode(TEST_NODE_NUM), NODEINFO_BITFIELD_IS_MUTED_MASK, false);
     ConfigChangedCounter counter;
     counter.observe(&service->configChanged);
 
@@ -2837,6 +2870,8 @@ void setup()
     RUN_TEST(test_editTransaction_abandoned_isRetiredOnNextAdminMessage);
     RUN_TEST(test_editTransaction_abandoned_laterWriteIsNoLongerDeferred);
     RUN_TEST(test_editTransaction_active_isNotRetired);
+    RUN_TEST(test_editTransaction_abandoned_isRetiredByPeriodicCheck);
+    RUN_TEST(test_editTransaction_active_isNotRetiredByPeriodicCheck);
     RUN_TEST(test_warn_license_noTransaction_emittedImmediately);
     RUN_TEST(test_warn_license_transaction_coalescedToSingleMessage);
 

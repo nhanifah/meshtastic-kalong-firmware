@@ -27,6 +27,7 @@
 #define min_default_broadcast_interval_secs IF_ROUTER(ONE_DAY / 2, 60 * 60)
 #define min_default_broadcast_smart_minimum_interval_secs 5 * 60
 #define default_wait_bluetooth_secs IF_ROUTER(1, 60)
+#define min_router_wait_bluetooth_secs 30               // shortest BLE window a router opens on each wake, long enough to connect
 #define default_sds_secs IF_ROUTER(ONE_DAY, UINT32_MAX) // Default to forever super deep sleep
 #define default_ls_secs IF_ROUTER(ONE_DAY, 5 * 60)
 #define default_min_wake_secs 10
@@ -113,6 +114,8 @@ class Default
                                                    TrafficType type);
     static uint8_t getConfiguredOrDefaultHopLimit(uint8_t configured);
     static uint32_t getConfiguredOrMinimumValue(uint32_t configured, uint32_t minValue);
+    // How long the node stays awake with Bluetooth on before light sleep; routers get at least 30 s.
+    static uint32_t getBluetoothWindowMs(uint32_t configuredSecs);
 
   private:
     // Note: Kept as uint32_t to match the public API parameter type

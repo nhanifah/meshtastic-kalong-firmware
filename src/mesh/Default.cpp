@@ -1,6 +1,7 @@
 #include "Default.h"
 
 #include "meshUtils.h"
+#include <algorithm>
 
 // Convert seconds to ms, clamping at INT32_MAX (~24.86 days)
 static inline uint32_t secondsToMsClamped(uint32_t secs)
@@ -17,6 +18,12 @@ uint32_t Default::getConfiguredOrDefaultMs(uint32_t configuredInterval, uint32_t
 uint32_t Default::getConfiguredOrDefaultMs(uint32_t configuredInterval)
 {
     return secondsToMsClamped(configuredInterval > 0 ? configuredInterval : default_broadcast_interval_secs);
+}
+
+uint32_t Default::getBluetoothWindowMs(uint32_t configuredSecs)
+{
+    uint32_t secs = configuredSecs > 0 ? configuredSecs : default_wait_bluetooth_secs;
+    return secondsToMsClamped(IF_ROUTER(std::max<uint32_t>(secs, min_router_wait_bluetooth_secs), secs));
 }
 
 uint32_t Default::getConfiguredOrDefault(uint32_t configured, uint32_t defaultValue)

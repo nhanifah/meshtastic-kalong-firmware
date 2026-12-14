@@ -14,6 +14,7 @@ class AdminModuleTestShim : public AdminModule
     using AdminModule::handleSetModuleConfig;
     using AdminModule::handleSetOwner;
     using AdminModule::responseIsSolicited; // request/response pairing gate
+    using AdminModule::runOnce;             // periodic edit-transaction expiry
     using AdminModule::setPassKey;
 
     // Run the handler as MeshModule::callModules() would for a packet that arrived via `src`.
